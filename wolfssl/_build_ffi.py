@@ -180,6 +180,12 @@ def make_flags(prefix, debug):
     cflags.append("-DHAVE_EX_DATA")
     cflags.append("-DOPENSSL_COMPATIBLE_DEFAULTS")
 
+    # dual algorithm (hybrid) certificates. Experimental in wolfSSL, so this
+    # is opt-in via the environment.
+    if os.getenv("WOLFSSLPY_ENABLE_DUAL_ALG_CERTS"):
+        flags.append("--enable-experimental")
+        flags.append("--enable-dual-alg-certs")
+
     if debug:
         flags.append("--enable-debug")
 
@@ -321,6 +327,50 @@ optional_funcs = [
                  "X509_EXTENSION* X509_EXTENSION_dup(X509_EXTENSION*)")
 ]
 optional_funcs = make_optional_func_list(libwolfssl_path, optional_funcs)
+
+# Functions with no OpenSSL-compatibility alias. Availability depends on how
+# wolfSSL was configured (WOLFSSL_TLS13, WOLFSSL_DUAL_ALG_CERTS,
+# WOLF_PRIVATE_KEY_ID, ...), so they get the same runtime detection.
+def native_func(name, sig):
+    return WolfFunction(name, sig, None)
+
+optional_native_funcs = [
+    # TLS 1.3 key shares
+    native_func("wolfSSL_UseKeyShare",
+                "int wolfSSL_UseKeyShare(WOLFSSL*, unsigned short)"),
+    native_func("wolfSSL_NoKeyShares",
+                "int wolfSSL_NoKeyShares(WOLFSSL*)"),
+    native_func("wolfSSL_UseSupportedCurve",
+                "int wolfSSL_UseSupportedCurve(WOLFSSL*, unsigned short)"),
+    native_func("wolfSSL_CTX_UseSupportedCurve",
+                "int wolfSSL_CTX_UseSupportedCurve(WOLFSSL_CTX*, unsigned short)"),
+    # Dual algorithm certificates: alternative private key
+    native_func("wolfSSL_CTX_use_AltPrivateKey_file",
+                "int wolfSSL_CTX_use_AltPrivateKey_file(WOLFSSL_CTX*, const char*, int)"),
+    native_func("wolfSSL_CTX_use_AltPrivateKey_buffer",
+                "int wolfSSL_CTX_use_AltPrivateKey_buffer(WOLFSSL_CTX*, const unsigned char*, long, int)"),
+    native_func("wolfSSL_use_AltPrivateKey_buffer",
+                "int wolfSSL_use_AltPrivateKey_buffer(WOLFSSL*, const unsigned char*, long, int)"),
+    native_func("wolfSSL_CTX_use_AltPrivateKey_Id_ex",
+                "int wolfSSL_CTX_use_AltPrivateKey_Id_ex(WOLFSSL_CTX*, const unsigned char*, long, int, long)"),
+    native_func("wolfSSL_CTX_use_AltPrivateKey_Id",
+                "int wolfSSL_CTX_use_AltPrivateKey_Id(WOLFSSL_CTX*, const unsigned char*, long, int)"),
+    native_func("wolfSSL_CTX_use_AltPrivateKey_Label",
+                "int wolfSSL_CTX_use_AltPrivateKey_Label(WOLFSSL_CTX*, const char*, int)"),
+    native_func("wolfSSL_use_AltPrivateKey_Id_ex",
+                "int wolfSSL_use_AltPrivateKey_Id_ex(WOLFSSL*, const unsigned char*, long, int, long)"),
+    native_func("wolfSSL_use_AltPrivateKey_Id",
+                "int wolfSSL_use_AltPrivateKey_Id(WOLFSSL*, const unsigned char*, long, int)"),
+    native_func("wolfSSL_use_AltPrivateKey_Label",
+                "int wolfSSL_use_AltPrivateKey_Label(WOLFSSL*, const char*, int)"),
+    # Dual algorithm certificates: CKS (hybrid signature) negotiation
+    native_func("wolfSSL_UseCKS",
+                "int wolfSSL_UseCKS(WOLFSSL*, unsigned char*, unsigned short)"),
+    native_func("wolfSSL_CTX_UseCKS",
+                "int wolfSSL_CTX_UseCKS(WOLFSSL_CTX*, unsigned char*, unsigned short)"),
+]
+optional_native_funcs = make_optional_func_list(libwolfssl_path,
+                                                optional_native_funcs)
 
 source = """
     #include <wolfssl/options.h>
@@ -577,6 +627,9 @@ cdef += """
 """
 
 for func in optional_funcs:
+    cdef += "{};".format(func.native_sig)
+
+for func in optional_native_funcs:
     cdef += "{};".format(func.native_sig)
 
 ffi_cdef = cdef + openssl.construct_cdef(optional_funcs, OLDTLS_ENABLED)

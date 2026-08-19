@@ -57,6 +57,11 @@ from wolfssl._methods import (  # noqa: F401
     PROTOCOL_DTLSv1_3, WolfSSLMethod as _WolfSSLMethod
 )
 
+# pylint: disable=wildcard-import
+from wolfssl._named_groups import *  # noqa: F401, F403
+from wolfssl._named_groups import NAMED_GROUPS  # noqa: F401
+# pylint: enable=wildcard-import
+
 _SSL_VERIFY_NONE = 0
 _SSL_VERIFY_PEER = 1
 _SSL_VERIFY_FAIL_IF_NO_PEER_CERT = 2
@@ -69,12 +74,76 @@ _VERIFY_MODE_LIST = [CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED]
 
 _SSL_SUCCESS = 1
 _SSL_FILETYPE_PEM = 1
+_SSL_FILETYPE_ASN1 = 2
+
+FILETYPE_PEM = _SSL_FILETYPE_PEM
+FILETYPE_ASN1 = _SSL_FILETYPE_ASN1
+
+# Dual algorithm certificates: CKS (hybrid signature) specifiers, matching the
+# WOLFSSL_CKS_SIGSPEC_* macros in <wolfssl/ssl.h>.
+CKS_SIGSPEC_NATIVE = 0x0001
+CKS_SIGSPEC_ALTERNATIVE = 0x0002
+CKS_SIGSPEC_BOTH = 0x0003
+CKS_SIGSPEC_EXTERNAL = 0x0004
+
+_CKS_SIGSPEC_LIST = [CKS_SIGSPEC_NATIVE, CKS_SIGSPEC_ALTERNATIVE,
+                     CKS_SIGSPEC_BOTH]
 _SSL_ERROR_WANT_READ = 2
 _SSL_ERROR_WANT_WRITE = 3
 
 _SOCKADDR_SZ = 16
 
 _PY3 = sys.version_info[0] == 3
+
+
+def _native(name):
+    """
+    Returns the native function NAME, raising NotImplementedError if the
+    linked libwolfSSL was not built with the feature that provides it.
+    """
+    try:
+        return getattr(_lib, name)
+    except AttributeError:
+        raise NotImplementedError(
+            "%s() is not available. Rebuild wolfSSL with the feature that "
+            "provides it (dual algorithm certificate APIs need "
+            "--enable-experimental --enable-dual-alg-certs, key share APIs "
+            "need TLS 1.3)." % name)
+
+
+def has_native(name):
+    """
+    Whether the linked libwolfSSL provides the native function NAME, e.g.
+    has_native("wolfSSL_CTX_UseCKS").
+    """
+    return hasattr(_lib, name)
+
+
+def _cks_sig_spec(sig_spec):
+    """
+    Normalizes a CKS signature specifier, or ordered preference list of them,
+    into a native byte buffer. The buffer is returned to the caller because
+    wolfSSL stores the pointer without copying it.
+    """
+    if isinstance(sig_spec, int):
+        sig_spec = [sig_spec]
+
+    sig_spec = list(sig_spec)
+
+    if not sig_spec:
+        raise ValueError("sig_spec must not be empty")
+
+    for spec in sig_spec:
+        if spec not in _CKS_SIGSPEC_LIST:
+            raise ValueError(
+                "invalid CKS signature specifier: %r. Must be one of "
+                "CKS_SIGSPEC_NATIVE, CKS_SIGSPEC_ALTERNATIVE or "
+                "CKS_SIGSPEC_BOTH" % (spec,))
+
+    # Build from a list of ints, not bytes: cffi appends a NUL terminator to
+    # a char array initialized from bytes, which would add a bogus trailing
+    # specifier to the list handed to wolfSSL.
+    return _ffi.new("unsigned char[]", [int(spec) for spec in sig_spec])
 
 
 class WolfSSL(object):
@@ -180,6 +249,7 @@ class SSLContext(object):
         self._check_hostname = False
         self._passwd_cb = None
         self._passwd_userdata = None
+        self._cks_sig_spec = None
         self.native_object = _lib.wolfSSL_CTX_new(method.native_object)
 
         # wolfSSL_CTX_new() takes ownership of the method.
@@ -347,6 +417,110 @@ class SSLContext(object):
             if ret != _SSL_SUCCESS:
                 raise SSLError("Unable to load private key. E(%d)" % ret)
 
+    def use_alt_private_key(self, keyfile, filetype=_SSL_FILETYPE_PEM):
+        """
+        Load the alternative private key used with dual algorithm (hybrid)
+        certificates, wraps native wolfSSL_CTX_use_AltPrivateKey_file().
+
+        This is the key matching the alternative public key carried in the
+        certificate's subject alternative public key info extension; the
+        certificate itself is still loaded with load_cert_chain().
+
+        Requires wolfSSL built with --enable-experimental
+        --enable-dual-alg-certs.
+        """
+        ret = _native("wolfSSL_CTX_use_AltPrivateKey_file")(
+            self.native_object, t2b(keyfile), filetype)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to load alternative private key. E(%d)"
+                           % ret)
+
+    def use_alt_private_key_buffer(self, data, filetype=_SSL_FILETYPE_PEM):
+        """
+        Load the alternative private key from a buffer, wraps native
+        wolfSSL_CTX_use_AltPrivateKey_buffer().
+        """
+        key = t2b(data)
+        ret = _native("wolfSSL_CTX_use_AltPrivateKey_buffer")(
+            self.native_object, key, len(key), filetype)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to load alternative private key. E(%d)"
+                           % ret)
+
+    def use_alt_private_key_id(self, key_id, dev_id, key_size=None):
+        """
+        Use an alternative private key held by a device (secure element,
+        PKCS#11 token, ...), identified by KEY_ID. Wraps native
+        wolfSSL_CTX_use_AltPrivateKey_Id(), or
+        wolfSSL_CTX_use_AltPrivateKey_Id_ex() when KEY_SIZE is given.
+
+        Requires wolfSSL built with WOLF_PRIVATE_KEY_ID.
+        """
+        key_id = t2b(key_id)
+
+        if key_size is None:
+            ret = _native("wolfSSL_CTX_use_AltPrivateKey_Id")(
+                self.native_object, key_id, len(key_id), dev_id)
+        else:
+            ret = _native("wolfSSL_CTX_use_AltPrivateKey_Id_ex")(
+                self.native_object, key_id, len(key_id), dev_id, key_size)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set alternative private key id. E(%d)"
+                           % ret)
+
+    def use_alt_private_key_label(self, label, dev_id):
+        """
+        Use an alternative private key held by a device, identified by LABEL.
+        Wraps native wolfSSL_CTX_use_AltPrivateKey_Label().
+
+        Requires wolfSSL built with WOLF_PRIVATE_KEY_ID.
+        """
+        ret = _native("wolfSSL_CTX_use_AltPrivateKey_Label")(
+            self.native_object, t2b(label), dev_id)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set alternative private key label. "
+                           "E(%d)" % ret)
+
+    def use_cks(self, sig_spec):
+        """
+        Set the CKS (hybrid signature) preference used with dual algorithm
+        certificates, wraps native wolfSSL_CTX_UseCKS().
+
+        SIG_SPEC is a single specifier or an ordered preference list of
+        CKS_SIGSPEC_NATIVE, CKS_SIGSPEC_ALTERNATIVE and CKS_SIGSPEC_BOTH.
+
+        Requires wolfSSL built with --enable-experimental
+        --enable-dual-alg-certs, and TLS 1.3.
+        """
+        native_func = _native("wolfSSL_CTX_UseCKS")
+        sig_spec_buf = _cks_sig_spec(sig_spec)
+
+        ret = native_func(self.native_object, sig_spec_buf,
+                          len(sig_spec_buf))
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set CKS signature specifier. E(%d)"
+                           % ret)
+
+        # wolfSSL keeps the pointer rather than copying the buffer.
+        self._cks_sig_spec = sig_spec_buf
+
+    def use_supported_curve(self, group):
+        """
+        Advertise the named GROUP in the supported groups extension, wraps
+        native wolfSSL_CTX_UseSupportedCurve(). GROUP is one of the
+        WOLFSSL_* values in wolfssl.NAMED_GROUPS.
+        """
+        ret = _native("wolfSSL_CTX_UseSupportedCurve")(self.native_object,
+                                                       group)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set supported curve. E(%d)" % ret)
+
     def load_verify_locations(self, cafile=None, capath=None, cadata=None):
         """
         Load a set of "certification authority" (CA) certificates used to
@@ -475,6 +649,7 @@ class SSLSocket(object):
 
         self._closed = False
         self._connected = connected
+        self._cks_sig_spec = None
         # Tracks whether the (DTLS) handshake has completed so I/O methods
         # don't re-drive it on every call.
         self._handshake_complete = False
@@ -565,6 +740,113 @@ class SSLSocket(object):
 
         if ret != _SSL_SUCCESS:
             raise SSLError("Unable to set wolfSSL SNI")
+
+    def use_alt_private_key_buffer(self, data, filetype=_SSL_FILETYPE_PEM):
+        """
+        Load the alternative private key used with dual algorithm (hybrid)
+        certificates from a buffer, for this connection only. Wraps native
+        wolfSSL_use_AltPrivateKey_buffer().
+
+        Requires wolfSSL built with --enable-experimental
+        --enable-dual-alg-certs.
+        """
+        key = t2b(data)
+        ret = _native("wolfSSL_use_AltPrivateKey_buffer")(
+            self.native_object, key, len(key), filetype)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to load alternative private key. E(%d)"
+                           % ret)
+
+    def use_alt_private_key_id(self, key_id, dev_id, key_size=None):
+        """
+        Use a device-held alternative private key identified by KEY_ID for
+        this connection. Wraps native wolfSSL_use_AltPrivateKey_Id(), or
+        wolfSSL_use_AltPrivateKey_Id_ex() when KEY_SIZE is given.
+
+        Requires wolfSSL built with WOLF_PRIVATE_KEY_ID.
+        """
+        key_id = t2b(key_id)
+
+        if key_size is None:
+            ret = _native("wolfSSL_use_AltPrivateKey_Id")(
+                self.native_object, key_id, len(key_id), dev_id)
+        else:
+            ret = _native("wolfSSL_use_AltPrivateKey_Id_ex")(
+                self.native_object, key_id, len(key_id), dev_id, key_size)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set alternative private key id. E(%d)"
+                           % ret)
+
+    def use_alt_private_key_label(self, label, dev_id):
+        """
+        Use a device-held alternative private key identified by LABEL for this
+        connection. Wraps native wolfSSL_use_AltPrivateKey_Label().
+
+        Requires wolfSSL built with WOLF_PRIVATE_KEY_ID.
+        """
+        ret = _native("wolfSSL_use_AltPrivateKey_Label")(
+            self.native_object, t2b(label), dev_id)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set alternative private key label. "
+                           "E(%d)" % ret)
+
+    def use_cks(self, sig_spec):
+        """
+        Set the CKS (hybrid signature) preference for this connection, wraps
+        native wolfSSL_UseCKS(). See SSLContext.use_cks().
+        """
+        native_func = _native("wolfSSL_UseCKS")
+        sig_spec_buf = _cks_sig_spec(sig_spec)
+
+        ret = native_func(self.native_object, sig_spec_buf,
+                          len(sig_spec_buf))
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set CKS signature specifier. E(%d)"
+                           % ret)
+
+        # wolfSSL keeps the pointer rather than copying the buffer.
+        self._cks_sig_spec = sig_spec_buf
+
+    def use_key_share(self, group):
+        """
+        Include a TLS 1.3 key share for the named GROUP in the ClientHello,
+        wraps native wolfSSL_UseKeyShare(). Call once per group, in order of
+        preference. GROUP is one of the WOLFSSL_* values in
+        wolfssl.NAMED_GROUPS, e.g. wolfssl.WOLFSSL_X25519MLKEM768.
+
+        Requires wolfSSL built with TLS 1.3 support.
+        """
+        ret = _native("wolfSSL_UseKeyShare")(self.native_object, group)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set key share. E(%d)" % ret)
+
+    def no_key_shares(self):
+        """
+        Send no key shares in the ClientHello, forcing a HelloRetryRequest so
+        the server picks the group. Wraps native wolfSSL_NoKeyShares().
+
+        Requires wolfSSL built with TLS 1.3 support.
+        """
+        ret = _native("wolfSSL_NoKeyShares")(self.native_object)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to disable key shares. E(%d)" % ret)
+
+    def use_supported_curve(self, group):
+        """
+        Advertise the named GROUP in the supported groups extension, wraps
+        native wolfSSL_UseSupportedCurve(). GROUP is one of the WOLFSSL_*
+        values in wolfssl.NAMED_GROUPS.
+        """
+        ret = _native("wolfSSL_UseSupportedCurve")(self.native_object, group)
+
+        if ret != _SSL_SUCCESS:
+            raise SSLError("Unable to set supported curve. E(%d)" % ret)
 
     def enable_crl(self, options):
         """

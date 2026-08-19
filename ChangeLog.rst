@@ -1,3 +1,17 @@
+wolfSSL-py (unreleased)
+============================================
+* Add TLS 1.3 key share bindings: SSLSocket.use_key_share(), no_key_shares(),
+  use_supported_curve() and the WOLFSSL_* named group constants
+  (wolfssl.NAMED_GROUPS)
+* Add dual algorithm (hybrid) certificate bindings: use_alt_private_key(),
+  use_alt_private_key_buffer(), use_alt_private_key_id(),
+  use_alt_private_key_label(), use_cks() and the CKS_SIGSPEC_* constants
+* Add wolfssl.has_native() to query optional native functions
+* Add X9.146 dual algorithm test certificates (ECDSA P-256 + ML-DSA-44) and an
+  end to end handshake test covering each CKS signature specifier
+* Build the bundled wolfSSL with dual algorithm certificate support when
+  WOLFSSLPY_ENABLE_DUAL_ALG_CERTS is set
+
 wolfSSL-py Release 5.9.2 (Jul 15, 2026)
 ============================================
 * Fix SSLSocket.write() corrupting bytes-like data such as bytearray/memoryview
